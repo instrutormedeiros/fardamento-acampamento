@@ -635,7 +635,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getFirestore, doc, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-        import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { initializeAuth, inMemoryPersistence, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyDTXuF1Tgrqn7PM9dURpZ4GS2pBRgpFomQ",
@@ -647,12 +647,13 @@
         };
 
         const ADMIN_EMAIL = 'admin@bravus.local';
+        const ADMIN_UID = 'BaQsQhot9mXeHlHH69LxwWwZpG53';
         const PRICE_DOC_PATH = ['loja', 'valoresCatalogo'];
         const REINO_PHONE = '5561998300711';
         const CARD_INSTALLMENT_FEE = 0.124;
         const firebaseApp = initializeApp(firebaseConfig);
+        const auth = initializeAuth(firebaseApp, { persistence: inMemoryPersistence });
         const firestore = getFirestore(firebaseApp);
-        const auth = getAuth(firebaseApp);
         const priceDocRef = doc(firestore, ...PRICE_DOC_PATH);
 
         function campingImage(filename, label) {
@@ -953,7 +954,7 @@
         let activeProduct = null;
         let cart = [];
         let isAdmin = false;
-        let priceOverrides = {};
+        let adminLoginAttempt = 0;
         let testimonialIndex = 0;
         let activeItemImages = [];
         let activeItemImageIndex = 0;
@@ -1197,6 +1198,7 @@
         function closeProduct() {
             closeItemImage();
             els.productModal.classList.add('hidden');
+            els.modalBody.replaceChildren();
             document.body.classList.remove('product-modal-open');
             activeProduct = null;
             syncBodyLock();
@@ -1464,20 +1466,17 @@
         }
 
         async function savePrice(key, value) {
-            if (!isAdmin) return;
+            if (!isAdmin || auth.currentUser?.uid !== ADMIN_UID) return;
             const parsed = Number(value);
-            if (!Number.isFinite(parsed) || parsed < 0) {
+            if (!value.trim() || !Number.isFinite(parsed) || parsed < 0) {
                 showModalError('Informe um valor válido.');
                 return;
             }
 
-            priceOverrides[key] = parsed;
-            setCatalogPrice(key, parsed);
-
             try {
-                await setDoc(priceDocRef, { prices: priceOverrides, updatedAt: new Date().toISOString() }, { merge: true });
+                await setDoc(priceDocRef, { prices: { [key]: parsed }, updatedAt: new Date().toISOString() }, { merge: true });
+                setCatalogPrice(key, parsed);
                 showModalSuccess('Valor atualizado e salvo.');
-                updateCart();
             } catch (error) {
                 showModalError('Não foi possível salvar. Confira as regras do Firebase.');
                 console.error('Erro ao salvar valor', error);
@@ -1713,6 +1712,9 @@
         }
 
         function closeAdminModal() {
+            adminLoginAttempt++;
+            els.adminPassword.value = '';
+            clearAdminLoginError();
             els.adminModal.classList.add('hidden');
             els.adminModal.classList.remove('flex');
             syncBodyLock();
@@ -1738,31 +1740,49 @@
 
         function updateAdminUI() {
             els.adminButton.innerHTML = isAdmin ? '<i class="fa-solid fa-user-shield"></i>' : '<i class="fa-solid fa-lock"></i>';
+            els.adminButton.title = isAdmin ? 'Modo admin ativo' : 'Modo administrador';
             els.adminButton.classList.toggle('text-brass', isAdmin);
             els.adminButton.classList.toggle('text-gray-500', !isAdmin);
             els.adminLoginForm.classList.toggle('hidden', isAdmin);
             els.adminLoggedPanel.classList.toggle('hidden', !isAdmin);
         }
 
+        function setAdminMode(enabled) {
+            if (isAdmin === enabled) return;
+            isAdmin = enabled;
+            updateAdminUI();
+            if (activeProduct) els.modalBody.innerHTML = renderProductModal(activeProduct);
+        }
+
         async function loginAdmin(event) {
             event.preventDefault();
             clearAdminLoginError();
             const password = els.adminPassword.value;
-            if (!password) return;
+            const submit = els.adminLoginForm.querySelector('button[type="submit"]');
+            if (!password || submit.disabled) return;
+            const attempt = ++adminLoginAttempt;
+            submit.disabled = true;
 
             try {
-                await signInWithEmailAndPassword(auth, ADMIN_EMAIL, password);
-                els.adminPassword.value = '';
+                const { user } = await signInWithEmailAndPassword(auth, ADMIN_EMAIL, password);
+                if (attempt !== adminLoginAttempt || user.uid !== ADMIN_UID) {
+                    await signOut(auth);
+                    if (attempt === adminLoginAttempt) showAdminLoginError('Conta sem permissão para editar.');
+                    return;
+                }
+                setAdminMode(true);
                 closeAdminModal();
             } catch (error) {
-                console.error('Erro de login admin', error);
-                showAdminLoginError('Senha incorreta ou usuário admin ainda não configurado no Firebase.');
+                if (attempt === adminLoginAttempt) showAdminLoginError('Não foi possível entrar. Confira a senha e a conexão.');
+            } finally {
+                submit.disabled = false;
             }
         }
 
         async function logoutAdmin() {
-            await signOut(auth);
+            setAdminMode(false);
             closeAdminModal();
+            await signOut(auth);
         }
 
         function checkout(event) {
@@ -2021,17 +2041,17 @@
         window.addEventListener('resize', updateTestimonials);
 
         onAuthStateChanged(auth, user => {
-            isAdmin = Boolean(user && user.email === ADMIN_EMAIL);
-            updateAdminUI();
-            if (activeProduct) {
-                els.modalBody.innerHTML = renderProductModal(activeProduct);
-            }
+            if (user?.uid !== ADMIN_UID) setAdminMode(false);
+        });
+
+        // O navegador pode restaurar uma página inteira pelo histórico.
+        window.addEventListener('pagehide', () => {
+            if (isAdmin || !els.adminModal.classList.contains('hidden')) logoutAdmin();
         });
 
         onSnapshot(priceDocRef, snapshot => {
-            if (!snapshot.exists()) return;
-            priceOverrides = snapshot.data().prices || {};
-            applyPriceOverrides(priceOverrides);
+            if (!snapshot.exists() || snapshot.metadata.hasPendingWrites) return;
+            applyPriceOverrides(snapshot.data().prices);
             renderCatalog();
             updateCart();
             if (activeProduct) {

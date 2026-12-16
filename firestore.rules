@@ -1,0 +1,12 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /loja/{catalogo} {
+      allow get: if catalogo in ['valoresCatalogo', 'dadosPrincipais'];
+      allow create, update: if catalogo == 'valoresCatalogo'
+        && request.auth != null
+        && request.auth.uid == 'BaQsQhot9mXeHlHH69LxwWwZpG53'
+        && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+  }
+}
