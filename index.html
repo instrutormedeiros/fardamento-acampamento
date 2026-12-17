@@ -188,6 +188,7 @@
             100% { transform: scale(1); }
         }
         .modal-panel { animation: rise .22s ease-out; }
+        .kit-save-bar { padding-bottom: max(12px, env(safe-area-inset-bottom, 0px)); }
         .cart-pulse { animation: cartPulse .38s ease-out; }
         .cart-float-label { display: none; }
         .testimonial-track {
@@ -626,7 +627,7 @@
                 <div class="rounded-md border border-green/40 bg-green/10 p-3 text-sm font-semibold text-green">
                     <i class="fa-solid fa-circle-check mr-2"></i>Modo admin ativo.
                 </div>
-                <p class="text-sm leading-relaxed text-gray-400">Abra qualquer kit para editar os valores. As alterações são salvas para todos.</p>
+                <p class="text-sm leading-relaxed text-gray-400">Cada kit tem seu próprio botão Salvar. Os novos valores só entram em vigor após a confirmação.</p>
                 <button id="adminLogoutButton" class="w-full rounded-md border border-red/50 px-4 py-3 text-sm font-bold uppercase text-red hover:bg-red hover:text-white" type="button">Sair do modo admin</button>
             </div>
         </div>
@@ -634,7 +635,7 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getFirestore, doc, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getFirestore, doc, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
         import { initializeAuth, inMemoryPersistence, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
 
         const firebaseConfig = {
@@ -1186,6 +1187,7 @@
         }
 
         function openProduct(productId) {
+            if (activeProduct && !closeProduct()) return;
             activeProduct = findProduct(productId);
             if (!activeProduct) return;
             els.modalTitle.textContent = activeProduct.title;
@@ -1196,12 +1198,15 @@
         }
 
         function closeProduct() {
+            if (savingPrices) return false;
+            if (changedPrices().length && !confirm('Descartar as alterações não salvas deste kit?')) return false;
             closeItemImage();
             els.productModal.classList.add('hidden');
             els.modalBody.replaceChildren();
             document.body.classList.remove('product-modal-open');
             activeProduct = null;
             syncBodyLock();
+            return true;
         }
 
         function openItemImage(itemIndex) {
@@ -1282,8 +1287,18 @@
                         </div>
                         <div id="modalSuccess" class="mt-4 hidden rounded-md border border-green/50 bg-green/10 p-3 text-sm font-semibold text-green"></div>
                         <div id="modalError" class="mt-4 hidden rounded-md border border-red/50 bg-red/10 p-3 text-sm text-red-100"></div>
-                        <div class="sticky bottom-0 mt-5 border-t border-line bg-panel/95 pt-4 backdrop-blur">
-                            <button class="btn-primary w-full rounded-md py-4 text-sm" type="button" data-add-kit>Adicionar kit completo</button>
+                        <div class="sticky bottom-0 mt-5 border-t border-line bg-panel/95 pt-4 backdrop-blur ${isAdmin ? 'kit-save-bar' : ''}">
+                            ${isAdmin ? `
+                                <p id="priceStatus" role="status" class="mb-2 text-center text-xs font-semibold text-brass">Sem alterações pendentes</p>
+                                <div class="grid grid-cols-2 gap-2">
+                                    <button class="btn-secondary rounded-md px-2 py-3 text-xs disabled:opacity-50" type="button" data-add-kit>Adicionar kit completo</button>
+                                    <button class="btn-primary rounded-md px-2 py-3 text-sm disabled:opacity-50" type="button" data-save-prices disabled>
+                                        <i class="fa-solid fa-floppy-disk mr-1" aria-hidden="true"></i> Salvar
+                                    </button>
+                                </div>
+                            ` : `
+                                <button class="btn-primary w-full rounded-md py-4 text-sm" type="button" data-add-kit>Adicionar kit completo</button>
+                            `}
                         </div>
                     </div>
                 </div>
@@ -1465,21 +1480,71 @@
             });
         }
 
-        async function savePrice(key, value) {
-            if (!isAdmin || auth.currentUser?.uid !== ADMIN_UID) return;
-            const parsed = Number(value);
-            if (!value.trim() || !Number.isFinite(parsed) || parsed < 0) {
-                showModalError('Informe um valor válido.');
+        let savingPrices = false;
+
+        function changedPrices() {
+            if (!isAdmin || !activeProduct) return [];
+            return [...els.modalBody.querySelectorAll('[data-price-key]')].filter(input =>
+                input.valueAsNumber !== Number(input.defaultValue)
+            );
+        }
+
+        function updatePriceStatus(message, color = 'text-brass') {
+            const status = document.getElementById('priceStatus');
+            if (!status) return;
+            const count = changedPrices().length;
+            status.classList.remove('text-brass', 'text-green', 'text-red-300');
+            status.classList.add(color);
+            status.textContent = message || (count ? 'Alterações não salvas' : 'Sem alterações pendentes');
+            els.modalBody.querySelector('[data-save-prices]').disabled = savingPrices || !count;
+            els.modalBody.querySelectorAll('[data-add-kit], [data-add-item]').forEach(button => {
+                button.disabled = savingPrices || count > 0;
+                button.classList.toggle('opacity-50', button.disabled);
+            });
+        }
+
+        async function saveKitPrices() {
+            if (!isAdmin || auth.currentUser?.uid !== ADMIN_UID || !activeProduct || savingPrices) return;
+            const changed = changedPrices();
+            if (!changed.length) return;
+            const invalid = changed.find(input => !input.value || !input.validity.valid);
+            if (invalid) {
+                updatePriceStatus('Informe um valor a partir de zero, com até duas casas decimais.', 'text-red-300');
+                invalid.scrollIntoView({ block: 'center' });
+                invalid.focus({ preventScroll: true });
                 return;
             }
 
+            const prices = Object.fromEntries(changed.map(input => [input.dataset.priceKey, input.valueAsNumber]));
+            if (!navigator.onLine) {
+                updatePriceStatus('Sem conexão. Tente salvar novamente quando voltar à internet.', 'text-red-300');
+                return;
+            }
+            const fields = els.modalBody.querySelectorAll('[data-price-key]');
+            const close = document.getElementById('closeProductModal');
+            savingPrices = true;
+            close.disabled = true;
+            fields.forEach(input => input.readOnly = true);
+            updatePriceStatus('Salvando alterações…');
+            let saved = false;
             try {
-                await setDoc(priceDocRef, { prices: { [key]: parsed }, updatedAt: new Date().toISOString() }, { merge: true });
-                setCatalogPrice(key, parsed);
-                showModalSuccess('Valor atualizado e salvo.');
+                // Uma única gravação confirmada pelo servidor, sem enfileirar edições offline.
+                await runTransaction(firestore, async transaction => {
+                    transaction.set(priceDocRef, { prices, updatedAt: new Date().toISOString() }, { merge: true });
+                }, { maxAttempts: 2 });
+                applyPriceOverrides(prices);
+                changed.forEach(input => {
+                    input.defaultValue = input.value = prices[input.dataset.priceKey].toFixed(2);
+                });
+                saved = true;
             } catch (error) {
-                showModalError('Não foi possível salvar. Confira as regras do Firebase.');
-                console.error('Erro ao salvar valor', error);
+                console.error('Falha ao salvar os valores do kit', error.code);
+            } finally {
+                savingPrices = false;
+                close.disabled = false;
+                fields.forEach(input => input.readOnly = false);
+                if (saved) updatePriceStatus('Valores do kit salvos.', 'text-green');
+                else updatePriceStatus('Não foi possível salvar. Confira a conexão e tente novamente.', 'text-red-300');
             }
         }
 
@@ -1948,6 +2013,7 @@
             if (addItemButton) addSingleItem(Number(addItemButton.dataset.addItem), addItemButton);
 
             if (event.target.closest('[data-add-kit]')) addCompleteKit();
+            if (event.target.closest('[data-save-prices]')) saveKitPrices();
 
             const removeButton = event.target.closest('[data-remove-line]');
             if (removeButton) removeLine(Number(removeButton.dataset.removeLine));
@@ -1966,9 +2032,6 @@
         });
 
         document.addEventListener('change', event => {
-            const priceInput = event.target.closest('[data-price-key]');
-            if (priceInput) savePrice(priceInput.dataset.priceKey, priceInput.value);
-
             if (event.target.matches('#paymentMethod, input[name="pixCondition"]')) {
                 updatePixPaymentOptions();
             }
@@ -1976,6 +2039,7 @@
         });
 
         document.addEventListener('input', event => {
+            if (event.target.matches('[data-price-key]')) updatePriceStatus();
             if (event.target.matches('#pixInstallmentCount')) {
                 renderPixInstallmentDates();
             }
@@ -2039,6 +2103,11 @@
             closeAdminModal();
         });
         window.addEventListener('resize', updateTestimonials);
+        window.addEventListener('beforeunload', event => {
+            if (!savingPrices && !changedPrices().length) return;
+            event.preventDefault();
+            event.returnValue = true;
+        });
 
         onAuthStateChanged(auth, user => {
             if (user?.uid !== ADMIN_UID) setAdminMode(false);
@@ -2051,11 +2120,18 @@
 
         onSnapshot(priceDocRef, snapshot => {
             if (!snapshot.exists() || snapshot.metadata.hasPendingWrites) return;
-            applyPriceOverrides(snapshot.data().prices);
+            const prices = snapshot.data().prices || {};
+            applyPriceOverrides(prices);
             renderCatalog();
             updateCart();
-            if (activeProduct) {
-                els.modalBody.innerHTML = renderProductModal(activeProduct);
+            if (isAdmin && activeProduct) {
+                // Preserve o rascunho ao receber atualizações de outros kits.
+                const dirty = new Set(changedPrices());
+                els.modalBody.querySelectorAll('[data-price-key]').forEach(input => {
+                    const value = prices[input.dataset.priceKey];
+                    if (dirty.has(input) || !Number.isFinite(value) || value < 0) return;
+                    input.defaultValue = input.value = value.toFixed(2);
+                });
             }
         }, error => {
             console.warn('Valores remotos indisponíveis. Usando valores locais.', error);
